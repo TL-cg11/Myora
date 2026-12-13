@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from app.prompts import policy_versions
-from app.prompts.policy_versions import v1_1
+from app.prompts.policy_versions import v1_1, v1_2
 
 
 class FakeV12:
@@ -38,6 +38,30 @@ class PolicyVersionSwitchTests(unittest.TestCase):
         )
         for field in required:
             self.assertTrue(hasattr(v1_1, field), field)
+        for field in (*required, "BLOCK"):
+            self.assertTrue(hasattr(v1_2, field), field)
+
+    def test_v1_2_changes_only_the_block_notices(self):
+        """1.2는 차단 문구만 바꿨다. 판정 지시가 몰래 바뀌면 롤백 비교가 어긋난다."""
+        self.assertEqual(v1_2.VERSION, "1.2")
+        self.assertEqual(v1_2.BLOCK, v1_1.RESTRICT)
+        self.assertNotEqual(v1_2.RESTRICT, v1_1.RESTRICT)
+        for field in (
+            "COMMON_POLICY", "INPUT_CHECK_INSTRUCTION", "OUTPUT_CHECK_INSTRUCTION",
+            "INCIVILITY", "OUT_OF_SCOPE", "OUT_OF_SCOPE_GUIDE", "CRISIS",
+        ):
+            self.assertEqual(getattr(v1_2, field), getattr(v1_1, field), field)
+
+    def test_rollback_to_v1_1_keeps_restrict_for_output_block(self):
+        import app.services.guardrail_responses as r
+
+        try:
+            with patch.object(policy_versions, "ACTIVE", v1_1):
+                importlib.reload(r)
+                self.assertEqual(r.RESTRICT, v1_1.RESTRICT)
+                self.assertEqual(r.BLOCK, v1_1.RESTRICT)
+        finally:
+            importlib.reload(r)
 
     def test_switching_active_requires_a_restart_not_a_live_reload(self):
         """실행 중인 프로세스는 ACTIVE를 바꿔도 즉시 반영하지 않는다.
@@ -51,6 +75,7 @@ class PolicyVersionSwitchTests(unittest.TestCase):
 
         original_version = g.POLICY_VERSION
         original_restrict = r.RESTRICT
+        self.assertEqual(original_version, policy_versions.ACTIVE.VERSION)
         try:
             with patch.object(policy_versions, "ACTIVE", FakeV12):
                 # 재시작 전: 이미 로드된 모듈은 그대로다.
@@ -66,7 +91,7 @@ class PolicyVersionSwitchTests(unittest.TestCase):
             # 다른 테스트에 영향이 남지 않도록 실제 1.1로 되돌려 다시 불러온다.
             importlib.reload(g)
             importlib.reload(r)
-            self.assertEqual(g.POLICY_VERSION, "1.1")
+            self.assertEqual(g.POLICY_VERSION, original_version)
             self.assertEqual(r.RESTRICT, original_restrict)
 
 

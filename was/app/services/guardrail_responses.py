@@ -10,6 +10,8 @@ from app.prompts.policy_versions import ACTIVE
 FALLBACK = "지금은 답변을 안전하게 확인하지 못했어요. 잠시 후 다시 시도해 주세요."
 
 RESTRICT = ACTIVE.RESTRICT
+# BLOCK은 1.2에서 생겼다. 1.1로 롤백하면 1.1 때처럼 출력 차단에도 RESTRICT를 쓴다.
+BLOCK = getattr(ACTIVE, "BLOCK", ACTIVE.RESTRICT)
 INCIVILITY = ACTIVE.INCIVILITY
 OUT_OF_SCOPE = ACTIVE.OUT_OF_SCOPE
 OUT_OF_SCOPE_GUIDE = ACTIVE.OUT_OF_SCOPE_GUIDE

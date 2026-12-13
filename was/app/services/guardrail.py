@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
 from app.config import settings
 from app.kafka_logging import emit_guardrail_decision_log
@@ -17,6 +17,7 @@ from app.prompts.policy_versions import ACTIVE
 from app.services.ai_client import completion
 from app.services.profanity import contains_profanity
 from app.services.guardrail_responses import (
+    BLOCK,
     CRISIS,
     FALLBACK,
     INCIVILITY,
@@ -61,6 +62,29 @@ class InputDecision(BaseModel):
         if self.decision == "crisis" and "G07" not in self.rules:
             raise ValueError("missing crisis rule")
         return self
+
+
+INPUT_DECISIONS = frozenset({"allow", "restrict", "crisis", "out_of_scope"})
+
+
+class UnexpectedInputDecision(ValueError):
+    """검사기 JSON은 읽혔지만 decision 값이 정해진 네 가지가 아니다.
+
+    깨진 JSON·규칙 불일치 같은 검사 실패(장애 문구)와 달리, 검사기가 어떤 판정을
+    내렸는데 그 값을 알 수 없는 경우다. 허용으로 볼 근거가 없으므로 차단으로 처리한다.
+    """
+
+
+def _has_unexpected_decision(raw: str) -> bool:
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return False
+    return (
+        isinstance(parsed, dict)
+        and "decision" in parsed
+        and parsed["decision"] not in INPUT_DECISIONS
+    )
 
 
 class OutputDecision(BaseModel):
@@ -144,7 +168,12 @@ async def inspect_input(data: dict, key: str) -> InputDecision:
         feature=data["service"],
         phase="input_check",
     )
-    return InputDecision.model_validate_json(raw)
+    try:
+        return InputDecision.model_validate_json(raw)
+    except ValidationError:
+        if _has_unexpected_decision(raw):
+            raise UnexpectedInputDecision("unexpected input decision") from None
+        raise
 
 
 async def inspect_output(data: dict, key: str) -> OutputDecision:
@@ -275,7 +304,7 @@ async def safe_answer(
                 raise ValueError("output too long")
             if redact(answer) != answer:
                 _emit_decision(service, "output", "block", ["G10"])
-                return SafeAnswer(RESTRICT, safe_question, decision="block", rules=("G10",))
+                return SafeAnswer(BLOCK, safe_question, decision="block", rules=("G10",))
             # 의미 검사가 오판하거나 장애가 나도 거친 답변이 새지 않도록 먼저 막는다.
             # 사용자 잘못이 아니라 생성 실패이므로 제한 문구가 아닌 장애 문구를 준다.
             if contains_profanity(answer):
@@ -286,11 +315,18 @@ async def safe_answer(
             _emit_decision(service, "output", verdict.decision, verdict.rules)
             if verdict.decision == "block":
                 return SafeAnswer(
-                    RESTRICT, safe_question, decision="block", rules=tuple(verdict.rules)
+                    BLOCK, safe_question, decision="block", rules=tuple(verdict.rules)
                 )
             return SafeAnswer(
                 answer, safe_question, True, decision.decision, tuple(decision.rules)
             )
+    except UnexpectedInputDecision:
+        # 판정 값을 알 수 없으면 범위 밖·장애가 아니라 차단 문구로 끝내고 생성하지 않는다.
+        logger.warning(
+            "guardrail policy=%s service=%s phase=input error=UnexpectedInputDecision",
+            POLICY_VERSION, service,
+        )
+        return SafeAnswer(RESTRICT, safe_question, decision="restrict")
     except (
         httpx.HTTPError,
         ValueError,
